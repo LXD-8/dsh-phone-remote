@@ -10,6 +10,12 @@ import { dirname, join } from 'node:path'
 
 const MAX_SUBSCRIPTIONS = 20
 const TTL_SECONDS = 600
+/**
+ * Bound one delivery attempt. Sends run in sequence, so a push service that
+ * accepts the request and never answers would otherwise stall this send and
+ * every later notification behind the same subscription forever.
+ */
+const SEND_TIMEOUT_MS = 10_000
 
 async function readJson(path) {
   try {
@@ -118,7 +124,7 @@ export async function createPushService({ home, webpush }) {
       let firstError = null
       for (const subscription of [...state.subscriptions]) {
         try {
-          await webpush.sendNotification(subscription, body, { TTL: TTL_SECONDS })
+          await webpush.sendNotification(subscription, body, { TTL: TTL_SECONDS, timeout: SEND_TIMEOUT_MS })
           sent += 1
         } catch (error) {
           const status = Number(error?.statusCode)

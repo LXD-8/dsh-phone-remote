@@ -630,6 +630,13 @@ export function apply(ctx, config) {
       response.pipe(res)
     })
     upstream.on('error', (error) => failProxy(res, error))
+    // A phone that closes the page, switches networks or drops off Wi-Fi must
+    // not leave the upstream request (a streamed download, an upload in flight)
+    // running with nobody to deliver to. A response that already ended is left
+    // alone so pooled upstream sockets can be reused.
+    res.once('close', () => {
+      if (!res.writableEnded) upstream.destroy()
+    })
     // GET and HEAD carry no body, and a retried request stream is already spent.
     if (req.method === 'GET' || req.method === 'HEAD') upstream.end()
     else req.pipe(upstream)
