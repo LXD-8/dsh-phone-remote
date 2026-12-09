@@ -39,6 +39,9 @@
       ]
     }
   },
+  "engines": {
+    "dsh": ">=0.2.1"
+  },
   "license": "MIT",
   "keywords": [
     "dsh",
