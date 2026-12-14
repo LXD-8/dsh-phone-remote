@@ -3,9 +3,16 @@
  *
  * The desktop DSH Web server listens on loopback only and requires a per-process
  * launch token. This plugin starts a small HTTP server on the local network,
- * asks the visitor for a PIN, mints a DSH browser session for them through
- * `connection.authenticatedUrl()`, and then transparently proxies the normal
- * DSH Web shell (including its WebSocket RPC channel) to that visitor.
+ * asks the visitor for a PIN, issues its own signed access cookie, registers a
+ * credential verifier with Connection, and then transparently proxies the
+ * normal DSH Web shell (including its WebSocket RPC channel) to that visitor.
+ *
+ * The verifier is what admits the gateway's own upstream requests: every
+ * proxied request carries a separate token derived from the gateway secret to
+ * the loopback Host, which turns it into the same owner Peer the desktop page
+ * holds. Connection removed `authenticatedUrl` and `requestRejection` in
+ * 0.2.2-rc.2, so this is the supported replacement: own credential +
+ * `connection.authentication`.
  *
  * It is intentionally loopback-only on the upstream side: the upstream Host and
  * Origin are always rewritten to the real loopback origin, so DSH's browser
@@ -23,10 +30,12 @@ import { ensureTls } from './tls.js'
 import { createPushService } from './push.js'
 
 export const name = 'phone-remote'
-export const inject = ['webServer', 'connection']
+export const inject = ['webServer', 'connection', 'connection.authentication']
 
 const STATE_VERSION = 1
 const COOKIE_NAME = 'dsh_phone_remote'
+/** Separate bearer credential the gateway presents to the loopback Host. */
+const UPSTREAM_COOKIE_NAME = 'dsh_phone_remote_upstream'
 /**
  * Browsers clamp persistent cookie lifetimes to 400 days, so this is the
  * longest lifetime one write can carry. Every proxied response refreshes the
@@ -36,10 +45,6 @@ const COOKIE_NAME = 'dsh_phone_remote'
 const COOKIE_MAX_AGE_MS = 400 * 24 * 60 * 60 * 1000
 const COOKIE_MAX_AGE_SECONDS = Math.floor(COOKIE_MAX_AGE_MS / 1000)
 const COOKIE_REFRESH_MS = 30 * 24 * 60 * 60 * 1000
-/** Lifetime assumed for a DSH session cookie that carries no Max-Age or Expires. */
-const UPSTREAM_SESSION_MS = 30 * 24 * 60 * 60 * 1000
-/** DSH browser-session cookies stay with the gateway; they never reach the phone. */
-const UPSTREAM_COOKIE_PREFIX = 'dsh-auth-'
 const LOGIN_WINDOW_MS = 10 * 60 * 1000
 const LOGIN_MAX_ATTEMPTS = 8
 const MAX_BODY_BYTES = 4096
@@ -144,6 +149,19 @@ function parseCookies(header) {
 }
 
 /**
+ * Read one header from the two shapes Connection passes: a Fetch `Headers`
+ * instance or a Node `IncomingHttpHeaders` record.
+ * @param headers - request headers.
+ * @param name - lower-case header name.
+ * @returns the first value, or undefined.
+ */
+function headerValue(headers, name) {
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) return headers.get(name) ?? undefined
+  const value = headers?.[name]
+  return typeof value === 'string' ? value : undefined
+}
+
+/**
  * Verify the gateway cookie and report whether it should be rolled forward.
  * Version 1 cookies (`v1.<expires>`) are still accepted so phones signed in
  * before the rolling lifetime keep their access; they are upgraded on sight.
@@ -174,23 +192,6 @@ function readAccessCookie(secret, header) {
     return { expires, refresh: true }
   }
   return undefined
-}
-
-/** Parse the shortest lifetime among a set of Set-Cookie values. */
-function cookieLifetimeMs(cookies) {
-  let shortest = Infinity
-  for (const cookie of cookies) {
-    const maxAge = /;\s*max-age=(\d+)/i.exec(cookie)
-    const expires = /;\s*expires=([^;]+)/i.exec(cookie)
-    let lifetime
-    if (maxAge !== null) lifetime = Number(maxAge[1]) * 1000
-    else if (expires !== null) {
-      const at = Date.parse(expires[1])
-      lifetime = Number.isFinite(at) ? at - Date.now() : undefined
-    }
-    if (lifetime !== undefined && lifetime > 0) shortest = Math.min(shortest, lifetime)
-  }
-  return Number.isFinite(shortest) ? shortest : UPSTREAM_SESSION_MS
 }
 
 function loginPage(options = {}) {
@@ -376,10 +377,24 @@ export function apply(ctx, config) {
     }
   })()
 
-  /** DSH browser session held by the gateway: { cookies, generation, refreshAt }. */
-  let upstreamSession = null
-  let upstreamMint = null
-  let upstreamGeneration = 0
+  /**
+   * One owner Peer speaks for every signed-in phone. Its credential is the
+   * gateway's separate upstream token, which the proxy forwards to the loopback
+   * Host on every request; Connection no longer exposes `authenticatedUrl`, so
+   * a registered verifier is the supported exchange. The phone's own cookie is
+   * never forwarded, so it cannot be replayed against the Host directly.
+   */
+  const gatewayPeer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+  const upstreamToken = () => state === undefined ? '' : sign(state.secret, 'phone-remote/upstream')
+  ctx.effect(() => ctx.connection.authentication.register({
+    authenticate(request) {
+      if (state === undefined) return undefined
+      const supplied = parseCookies(headerValue(request.headers, 'cookie'))[UPSTREAM_COOKIE_NAME]
+      return typeof supplied === 'string' && safeEqualString(supplied, upstreamToken())
+        ? gatewayPeer
+        : undefined
+    },
+  }))
 
   const limiter = createLimiter()
   const sockets = new Set()
@@ -432,79 +447,6 @@ export function apply(ctx, config) {
     }
   }
 
-  async function exchangeDshAuth() {
-    const authenticated = ctx.connection.authenticatedUrl(targetOrigin + '/')
-    const url = new URL(authenticated)
-    return await new Promise((resolve, reject) => {
-      const request = http.get({
-        host: url.hostname.replace(/^\[|\]$/g, ''),
-        port: Number(url.port || 80),
-        path: url.pathname + url.search,
-        headers: { host: targetAuthority, accept: 'text/html' },
-      }, (response) => {
-        const cookies = response.headers['set-cookie'] ?? []
-        response.resume()
-        if (cookies.length === 0) {
-          reject(new Error(`DSH 主程序返回 ${response.statusCode}，但没有签发登录凭证`))
-          return
-        }
-        resolve(cookies.map((cookie) => cookie
-          .replace(/;\s*secure\b/gi, '')
-          .replace(/;\s*domain=[^;]*/gi, '')))
-      })
-      request.on('error', reject)
-      request.setTimeout(5000, () => request.destroy(new Error('连接 DSH 主程序超时')))
-    })
-  }
-
-  /** Mint one DSH browser session and remember when it should be renewed. */
-  async function mintUpstreamSession() {
-    const cookies = await exchangeDshAuth()
-    const lifetime = Math.max(60_000, cookieLifetimeMs(cookies))
-    upstreamGeneration += 1
-    return { cookies, generation: upstreamGeneration, refreshAt: Date.now() + Math.floor(lifetime / 2) }
-  }
-
-  /** Share one in-flight mint between concurrent requests. */
-  function mintUpstreamSessionOnce() {
-    if (upstreamMint === null) {
-      upstreamMint = mintUpstreamSession()
-        .then((session) => {
-          upstreamSession = session
-          return session
-        })
-        .finally(() => {
-          upstreamMint = null
-        })
-    }
-    return upstreamMint
-  }
-
-  /**
-   * Return the DSH session the gateway injects upstream. It lives on this
-   * server, never in the phone's browser, so the phone keeps its access after
-   * DSH restarts or its own session cookie runs out.
-   * @param afterGeneration - when set, accept the cached session only if it is
-   * newer than this generation (the one an upstream 401 just rejected);
-   * otherwise renew it once the cached session reaches half its lifetime.
-   */
-  async function upstreamCookies(afterGeneration = null) {
-    if (afterGeneration === null) {
-      if (upstreamSession !== null && Date.now() < upstreamSession.refreshAt) return upstreamSession
-    } else if (upstreamSession !== null && upstreamSession.generation > afterGeneration) {
-      return upstreamSession
-    }
-    const stale = upstreamSession
-    try {
-      return await mintUpstreamSessionOnce()
-    } catch (error) {
-      // A DSH hiccup must not log the phone out while the previous cookie is
-      // still the better bet; a second 401 below clears it instead.
-      if (stale !== null) return stale
-      throw error
-    }
-  }
-
   function schemeOf(req) {
     if (req.socket.encrypted === true) return 'https'
     // Tailscale Serve and Cloudflare Tunnel terminate TLS locally and forward
@@ -520,15 +462,15 @@ export function apply(ctx, config) {
     return 'http'
   }
 
-  function forwardedHeaders(req, scheme, cookies) {
+  function forwardedHeaders(req, scheme) {
     const headers = { ...req.headers }
     for (const key of HOP_BY_HOP) delete headers[key]
     headers.host = targetAuthority
-    // The gateway owns the upstream DSH session; whatever session cookies the
-    // phone still carries are ignored rather than relayed.
-    const cookieHeader = cookies.map((cookie) => cookie.split(';', 1)[0]).join('; ')
-    if (cookieHeader === '') delete headers.cookie
-    else headers.cookie = cookieHeader
+    // The gateway's separate upstream token is the only credential the loopback
+    // Host sees; stale DSH and gateway cookies the phone carries are ignored.
+    const upstream = upstreamToken()
+    if (upstream === '') delete headers.cookie
+    else headers.cookie = `${UPSTREAM_COOKIE_NAME}=${upstream}`
     if (headers.origin !== undefined) headers.origin = targetOrigin
     if (typeof headers.referer === 'string' && headers.referer.startsWith('http')) {
       try {
@@ -568,42 +510,34 @@ export function apply(ctx, config) {
     res.end(page.body)
   }
 
+  /** A DSH-issued session cookie must stay on the gateway, never reach the phone. */
+  function isDshSessionCookie(cookie) {
+    return cookie.startsWith('dsh-auth-') || cookie.startsWith('dsh-desktop-session=')
+  }
+
   /**
-   * Relay one request to the loopback DSH server with the gateway's DSH session.
-   * A 401 means the upstream session is gone (DSH restarted, or its own lifetime
-   * ran out): mint a fresh one and retry once, so the phone is never asked for
-   * the access code again while its gateway cookie is valid.
+   * Relay one request to the loopback DSH server with the gateway's upstream
+   * token. The verifier registered at activation admits that token as an owner
+   * Peer, so no separate DSH session has to be minted. A 401 now means the
+   * verifier is gone (the plugin was unloaded) or the token was rejected: drop
+   * the phone cookie and show the access-code page instead of looping.
    * @param refreshCookie - rolled gateway cookie to attach, or null.
-   * @param rejectedGeneration - DSH session generation the upstream just
-   * rejected; null on the first try.
    */
-  async function proxy(req, res, refreshCookie = null, rejectedGeneration = null) {
+  function proxy(req, res, refreshCookie = null) {
     const scheme = schemeOf(req)
     const requestOrigin = `${scheme}://${req.headers.host ?? `127.0.0.1:${actualPort}`}`
-    let session
-    try {
-      session = await upstreamCookies(rejectedGeneration)
-    } catch (error) {
-      failProxy(res, error)
-      return
-    }
     const upstream = http.request({
       host: targetHost,
       port: targetPort,
       method: req.method,
       path: req.url,
-      headers: forwardedHeaders(req, scheme, session.cookies),
+      headers: forwardedHeaders(req, scheme),
     }, (response) => {
       if (response.statusCode === 401 && (req.method === 'GET' || req.method === 'HEAD')) {
         response.resume()
-        if (rejectedGeneration === null) {
-          // Any GET/HEAD can be replayed safely once a fresh DSH session exists.
-          proxy(req, res, refreshCookie, session.generation).catch((error) => failProxy(res, error))
-          return
-        }
         if (String(req.headers.accept ?? '').includes('text/html')) {
-          // Even a fresh DSH session was refused: the gateway itself has to
-          // re-authenticate, so drop the cookie and show the access-code page.
+          // The gateway credential was refused: drop it and show the
+          // access-code page rather than retrying the same request.
           res.writeHead(303, {
             location: '/',
             'cache-control': 'no-store',
@@ -618,7 +552,7 @@ export function apply(ctx, config) {
       if (headers.location !== undefined) headers.location = rewriteLocation(headers.location, requestOrigin)
       if (headers['set-cookie'] !== undefined) {
         const relayed = headers['set-cookie']
-          .filter((cookie) => !cookie.startsWith(UPSTREAM_COOKIE_PREFIX))
+          .filter((cookie) => !isDshSessionCookie(cookie))
           .map((cookie) => cookie
             .replace(/;\s*secure\b/gi, '')
             .replace(/;\s*domain=[^;]*/gi, ''))
@@ -637,7 +571,7 @@ export function apply(ctx, config) {
     res.once('close', () => {
       if (!res.writableEnded) upstream.destroy()
     })
-    // GET and HEAD carry no body, and a retried request stream is already spent.
+    // GET and HEAD carry no body.
     if (req.method === 'GET' || req.method === 'HEAD') upstream.end()
     else req.pipe(upstream)
   }
@@ -718,14 +652,6 @@ export function apply(ctx, config) {
         res.end(loginPage({ error: '访问码不正确，请再试一次。', pin: submitted }))
         return
       }
-      try {
-        await mintUpstreamSessionOnce()
-      } catch (error) {
-        console.error('[phone-remote] auth exchange:', error)
-        res.writeHead(502, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-        res.end(loginPage({ error: '无法建立 DSH 会话。请确认电脑上的 DSH 开着，然后重试。' }))
-        return
-      }
       limiter.reset(ip)
       res.writeHead(303, {
         location: '/',
@@ -757,25 +683,15 @@ export function apply(ctx, config) {
 
   /**
    * Tunnel one WebSocket upgrade to the loopback DSH server with the gateway's
-   * DSH session. Like `proxy`, a 401 re-mints the session and retries once.
-   * @param rejectedGeneration - DSH session generation the upstream just
-   * rejected; null on the first try.
+   * upstream token, which the registered verifier admits as an owner Peer.
    */
-  async function upgrade(req, socket, head, rejectedGeneration = null) {
+  async function upgrade(req, socket, head) {
     await statePromise
     if (readAccessCookie(state?.secret ?? '', req.headers.cookie) === undefined) {
       socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
       return
     }
-    let session
-    try {
-      session = await upstreamCookies(rejectedGeneration)
-    } catch (error) {
-      console.error('[phone-remote] session:', error)
-      socket.destroy()
-      return
-    }
-    const cookieHeader = session.cookies.map((cookie) => cookie.split(';', 1)[0]).join('; ')
+    const cookieHeader = `${UPSTREAM_COOKIE_NAME}=${upstreamToken()}`
     const lines = [`GET ${req.url ?? '/'} HTTP/1.1`]
     const raw = req.rawHeaders
     for (let index = 0; index + 1 < raw.length; index += 2) {
@@ -806,19 +722,16 @@ export function apply(ctx, config) {
       upstream.write(lines.join('\r\n') + '\r\n\r\n')
       if (head?.length) upstream.write(head)
     })
-    // Inspect the upstream status before wiring the tunnel so an expired
-    // session can be renewed instead of reaching the phone as a 401.
+    // Inspect the upstream status before wiring the tunnel so a refused
+    // credential is reported cleanly instead of becoming a broken tunnel.
     let received = Buffer.alloc(0)
     const onData = (chunk) => {
       received = Buffer.concat([received, chunk])
       if (!received.includes('\r\n\r\n')) return
       upstream.off('data', onData)
-      if (rejectedGeneration === null && received.subarray(0, 12).toString('latin1') === 'HTTP/1.1 401') {
+      if (received.subarray(0, 12).toString('latin1') === 'HTTP/1.1 401') {
         upstream.destroy()
-        upgrade(req, socket, head, session.generation).catch((error) => {
-          console.error('[phone-remote] upgrade:', error)
-          socket.destroy()
-        })
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
         return
       }
       socket.write(received)
@@ -971,17 +884,14 @@ export function apply(ctx, config) {
     const disposeStatus = ctx.webServer.register({
       kind: 'exact',
       path: '/phone-remote/status',
+      // Only an admitted Peer may read the PIN; the desktop page and the
+      // gateway's own proxied requests both carry one.
+      auth: 'required',
       handler: async (req, res) => {
         await statePromise
         await pushPromise
         if (req.method !== 'GET') {
           res.writeHead(405, { allow: 'GET' })
-          res.end()
-          return
-        }
-        const rejection = ctx.connection.requestRejection(req)
-        if (rejection !== undefined) {
-          res.writeHead(rejection)
           res.end()
           return
         }
@@ -991,17 +901,12 @@ export function apply(ctx, config) {
     const disposeRotate = ctx.webServer.register({
       kind: 'exact',
       path: '/phone-remote/rotate',
+      auth: 'required',
       handler: async (req, res) => {
         await statePromise
         await pushPromise
         if (req.method !== 'POST') {
           res.writeHead(405, { allow: 'POST' })
-          res.end()
-          return
-        }
-        const rejection = ctx.connection.requestRejection(req)
-        if (rejection !== undefined) {
-          res.writeHead(rejection)
           res.end()
           return
         }
@@ -1020,16 +925,11 @@ export function apply(ctx, config) {
     const disposeSubscribe = ctx.webServer.register({
       kind: 'exact',
       path: '/phone-remote/push/subscribe',
+      auth: 'required',
       handler: async (req, res) => {
         await pushPromise
         if (req.method !== 'POST') {
           res.writeHead(405, { allow: 'POST' })
-          res.end()
-          return
-        }
-        const rejection = ctx.connection.requestRejection(req)
-        if (rejection !== undefined) {
-          res.writeHead(rejection)
           res.end()
           return
         }
@@ -1056,16 +956,11 @@ export function apply(ctx, config) {
     const disposeUnsubscribe = ctx.webServer.register({
       kind: 'exact',
       path: '/phone-remote/push/unsubscribe',
+      auth: 'required',
       handler: async (req, res) => {
         await pushPromise
         if (req.method !== 'POST') {
           res.writeHead(405, { allow: 'POST' })
-          res.end()
-          return
-        }
-        const rejection = ctx.connection.requestRejection(req)
-        if (rejection !== undefined) {
-          res.writeHead(rejection)
           res.end()
           return
         }
@@ -1092,16 +987,11 @@ export function apply(ctx, config) {
     const disposeTest = ctx.webServer.register({
       kind: 'exact',
       path: '/phone-remote/push/test',
+      auth: 'required',
       handler: async (req, res) => {
         await pushPromise
         if (req.method !== 'POST') {
           res.writeHead(405, { allow: 'POST' })
-          res.end()
-          return
-        }
-        const rejection = ctx.connection.requestRejection(req)
-        if (rejection !== undefined) {
-          res.writeHead(rejection)
           res.end()
           return
         }

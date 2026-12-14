@@ -25,24 +25,26 @@ with a per-process launch token. The plugin starts HTTP and HTTPS listeners on
 the local network and keeps the real DSH server as its upstream:
 
 1. The visitor opens the gateway and enters the six-digit access code.
-2. On success the gateway asks `ctx.connection.authenticatedUrl()` for a normal
-   DSH browser session, keeps that cookie on the server, and sets its own signed
-   gateway cookie on the phone.
+2. On success the gateway sets its own signed access cookie on the phone and
+   registers a verifier with `ctx.connection.authentication` at activation. The
+   verifier accepts a separate upstream token derived from the gateway secret
+   (never the phone's cookie), so the loopback Host admits the proxy as the
+   owner Peer.
 3. It proxies the page, static assets and the `/api/remote.mux` WebSocket to the
-   loopback server, rewriting upstream `Host` and `Origin` to the real loopback
-   authority. DSH's browser-trust fence and session authorization therefore
-   keep working unchanged.
+   loopback server, forwarding only that upstream token and rewriting `Host` and
+   `Origin` to the real loopback authority. DSH's route admission and
+   browser-trust fence therefore keep working unchanged.
 
 The access code is needed once per phone. The gateway cookie is written with the
 longest lifetime browsers accept (400 days) and is rolled forward on every visit
 once it is 30 days old, so a phone that does not clear its cookies stays signed
-in. The DSH session itself belongs to the gateway: when DSH restarts, or its own
-session cookie runs out, the gateway mints a new one on the next request instead
-of asking the phone again. Rotating the access code is the deliberate way to
-revoke a phone.
+in. The phone's access cookie and the server-side upstream token derived from
+the same secret are the only credentials: DSH restarts are transparent because
+the plugin re-registers its verifier from `$DSH_HOME/phone-remote.json`.
+Rotating the access code is the deliberate way to revoke a phone.
 
 The phone runs the same Web bundles and UI the desktop shows. The gateway adds
-only the LAN listeners, the access-code page and the DSH session relay; it does
+only the LAN listeners, the access-code page and the cookie verifier; it does
 not reimplement sessions, chat or tool execution.
 
 ## Push notifications
@@ -216,21 +218,25 @@ available to the agent. Treat it like a password.
   visit, so it lasts until the phone clears its site data. On HTTPS it is also
   `Secure`. Rotating the code rotates the signing key and revokes every existing
   phone and push subscription.
-- DSH's own browser session stays on the gateway and is renewed silently. The
-  phone's browser only carries the gateway cookie; stale DSH cookies a phone may
-  still hold are ignored, never relayed.
+- DSH's own browser-session cookies (Token's `dsh-auth-*` or Desktop's
+  `dsh-desktop-session`) never reach the phone. The gateway sends only its own
+  upstream token, and the verifier it registers turns that token into an owner
+  Peer. Stale DSH cookies a phone may still hold are ignored.
 - Both listeners bind `0.0.0.0` and are reachable from every interface the
   computer has. Disable the plugin (or change the ports) when you do not want it
   listening.
-- The gateway holds one DSH browser session and uses it for every signed-in
-  phone. Any phone that has the gateway cookie has the same DSH control the code
-  grants; revoke access by rotating the code.
+- The gateway registers one owner Peer and admits a separate upstream token,
+  derived from the secret in `$DSH_HOME/phone-remote.json` (mode `0600`), as
+  that Peer on every upstream request. Any phone that has the access cookie has
+  the same DSH control the code grants; the phone's cookie is never forwarded,
+  so it cannot be replayed against the loopback Host by itself. Revoke access
+  by rotating the code.
 - The push subscription is a separate capability from the access code. Rotating
   the code clears it; disabling the plugin stops delivery.
 
 ## Requirements and limits
 
-- DSH desktop with the Web UI; tested on macOS against DSH `0.2.2-rc.1`.
+- DSH desktop with the Web UI; tested on macOS against DSH `0.3.0-rc.1`.
 - `openssl` on the Host for the local CA (macOS ships it).
 - Phone and computer on the same LAN; ports 17890 and 17891 free.
 - Allow incoming connections for DeepSeek Harness in the computer's firewall.
@@ -246,19 +252,22 @@ available to the agent. Treat it like a password.
 
 ## Verification
 
-Checked against DSH `0.2.2-rc.1` on macOS:
+Checked against DSH `0.3.0-rc.1` on macOS:
 
 - HTTP and HTTPS sign-in, the wrong-code error, and the rate limit;
-- login persistence: the phone keeps access after a simulated DSH restart (a
-  new process token with its own sessions dropped), a JSON GET and a WebSocket
-  upgrade are retried with a freshly minted session, a 31-day-old gateway cookie
-  is rolled forward, and a version-1 30-day cookie still signs in;
+- login persistence: the phone keeps access after a real DSH Host restart, a
+  31-day-old gateway cookie is rolled forward, and a version-1 30-day cookie
+  still signs in;
 - the gateway relays no DSH session cookie to the phone and ignores stale ones
   the phone still sends;
 - the generated CA verifies the HTTPS server certificate, and the
   `.mobileconfig` passes `plutil -lint`;
-- minting a DSH session and proxying the page, static assets, `/api` calls and
-  the `/api/remote.mux` WebSocket over both HTTP (101) and HTTPS/WSS (101);
+- the registered verifier admits the derived upstream token on
+  `/phone-remote/*` routes and on the `/api/remote.mux` WebSocket; the phone
+  cookie alone is refused by the loopback Host; the desktop page still
+  authenticates through its own DSH cookie; the page and static assets proxy
+  over both HTTP and HTTPS, and the mux WebSocket upgrades over HTTP (101) and
+  HTTPS/WSS (101);
 - the service worker is served with the root scope and registers on the HTTPS
   origin;
 - push subscribe/unsubscribe/status routes, and a `web-push` send to a local
