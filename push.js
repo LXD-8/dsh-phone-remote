@@ -72,11 +72,20 @@ export async function createPushService({ home, webpush }) {
   if (!Array.isArray(state.subscriptions)) state.subscriptions = []
   state.subscriptions = state.subscriptions.filter(validSubscription).slice(-MAX_SUBSCRIPTIONS)
 
-  const save = async () => {
-    const temporary = `${file}.${process.pid}.tmp`
-    await fs.writeFile(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
-    await fs.rename(temporary, file)
-    try { await fs.chmod(file, 0o600) } catch { /* best effort */ }
+  /**
+   * Serialize saves. Concurrent subscribe calls used to share one temporary
+   * path and interleave their writes, leaving a corrupt JSON file behind.
+   */
+  let saving = Promise.resolve()
+  const save = () => {
+    const write = saving.then(async () => {
+      const temporary = `${file}.${process.pid}.tmp`
+      await fs.writeFile(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
+      await fs.rename(temporary, file)
+      try { await fs.chmod(file, 0o600) } catch { /* best effort */ }
+    })
+    saving = write.catch(() => {})
+    return write
   }
   await save()
 
