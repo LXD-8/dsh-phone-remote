@@ -12,7 +12,9 @@
  * the loopback Host, which turns it into the same owner Peer the desktop page
  * holds. Connection removed `authenticatedUrl` and `requestRejection` in
  * 0.2.2-rc.2, so this is the supported replacement: own credential +
- * `connection.authentication`.
+ * `connection.authentication`. Cordis names associated services with a colon
+ * (`connection:authentication` in `inject`), while property access stays
+ * `ctx.connection.authentication`.
  *
  * It is intentionally loopback-only on the upstream side: the upstream Host and
  * Origin are always rewritten to the real loopback origin, so DSH's browser
@@ -30,7 +32,7 @@ import { ensureTls } from './tls.js'
 import { createPushService } from './push.js'
 
 export const name = 'phone-remote'
-export const inject = ['webServer', 'connection', 'connection.authentication']
+export const inject = ['webServer', 'connection', 'connection:authentication']
 
 const STATE_VERSION = 1
 const COOKIE_NAME = 'dsh_phone_remote'

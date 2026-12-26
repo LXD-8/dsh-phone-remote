@@ -236,7 +236,9 @@ available to the agent. Treat it like a password.
 
 ## Requirements and limits
 
-- DSH desktop with the Web UI; tested on macOS against DSH `0.3.0-rc.1`.
+- DSH desktop with the Web UI, `0.4.0-alpha.1` or newer in the `0.4` line
+  (`engines.dsh: ^0.4.0-alpha.1`; audited against `0.4.0-alpha.1` and
+  `0.4.0-alpha.2`).
 - `openssl` on the Host for the local CA (macOS ships it).
 - Phone and computer on the same LAN; ports 17890 and 17891 free.
 - Allow incoming connections for DeepSeek Harness in the computer's firewall.
@@ -252,7 +254,12 @@ available to the agent. Treat it like a password.
 
 ## Verification
 
-Checked against DSH `0.3.0-rc.1` on macOS:
+The end-to-end checks below were run against DSH `0.3.0-rc.1` on macOS. The
+DSH `0.4.0-alpha.1` and `0.4.0-alpha.2` compatibility of the Host and Client
+boundaries this plugin uses was re-audited against those releases' shipped
+package sources and upgrade guides (the `connection:authentication` inject key,
+`createPeer` and `authentication.register`, WebServer `auth: 'required'` routes,
+the `settings.section` slot, and `uiWorkspace.openSession`):
 
 - HTTP and HTTPS sign-in, the wrong-code error, and the rate limit;
 - login persistence: the phone keeps access after a real DSH Host restart, a
